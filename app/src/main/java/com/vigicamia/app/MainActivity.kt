@@ -23,9 +23,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,19 +35,28 @@ import androidx.compose.material.icons.filled.Brightness2
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.CropFree
+import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
@@ -69,6 +78,7 @@ import kotlinx.coroutines.withContext
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -152,21 +162,30 @@ private fun applyNightVisionToBitmap(source: Bitmap, greenTint: Boolean): Bitmap
     return result
 }
 
-// Calcula una firma rápida de píxeles para saber si la imagen está congelada
-private fun computeFrameSignature(bmp: Bitmap): Long {
+// Calcula firma rápida de píxeles (congelamiento) y brillo promedio (detección de linternas)
+private fun analyzeFrameStats(bmp: Bitmap): Pair<Long, Float> {
     var hash = 1125899906842597L
+    var totalLuma = 0L
+    var sampleCount = 0
     val stepX = (bmp.width / 16).coerceAtLeast(1)
     val stepY = (bmp.height / 16).coerceAtLeast(1)
     var y = 0
     while (y < bmp.height) {
         var x = 0
         while (x < bmp.width) {
-            hash = 31L * hash + bmp.getPixel(x, y).toLong()
+            val pixel = bmp.getPixel(x, y)
+            hash = 31L * hash + pixel.toLong()
+            val r = (pixel shr 16) and 0xFF
+            val g = (pixel shr 8) and 0xFF
+            val b = pixel and 0xFF
+            totalLuma += (r * 299 + g * 587 + b * 114) / 1000
+            sampleCount++
             x += stepX
         }
         y += stepY
     }
-    return hash
+    val avgLuma = if (sampleCount > 0) totalLuma.toFloat() / sampleCount else 0f
+    return Pair(hash, avgLuma)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -189,8 +208,18 @@ fun VigiCamScreen() {
     var pathInput by remember { mutableStateOf(prefs.streamPath) }
     var showConfigDialog by remember { mutableStateOf(false) }
 
+    // Controles tácticos: Modo Noche, Zoom Digital, Perímetro Virtual y Haz de Luz
     var nightVisionEnabled by remember { mutableStateOf(false) }
     var nightVisionGreen by remember { mutableStateOf(true) }
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var perimeterEnabled by remember { mutableStateOf(false) }
+    // Coordenadas normalizadas (0.0 a 1.0) del Perímetro Virtual
+    var zoneLeft by remember { mutableFloatStateOf(0.20f) }
+    var zoneTop by remember { mutableFloatStateOf(0.20f) }
+    var zoneRight by remember { mutableFloatStateOf(0.80f) }
+    var zoneBottom by remember { mutableFloatStateOf(0.85f) }
+    var flashlightDetected by remember { mutableStateOf(false) }
 
     var showLandscapeHud by remember { mutableStateOf(true) }
     var videoBoxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -209,52 +238,78 @@ fun VigiCamScreen() {
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
     val libVLC = remember {
-        LibVLC(context, arrayListOf("--no-drop-late-frames", "--no-skip-frames", "--rtsp-tcp"))
-    }
-    val mediaPlayer = remember { MediaPlayer(libVLC) }
-
-    fun applyFullStretch() {
-        val w = videoBoxSize.width
-        val h = videoBoxSize.height
-        if (w > 0 && h > 0) {
-            try {
-                mediaPlayer.vlcVout.setWindowSize(w, h)
-                if (isLandscape) {
-                    mediaPlayer.aspectRatio = "$w:$h"
-                    mediaPlayer.scale = 0f
-                } else {
-                    mediaPlayer.aspectRatio = null
-                    mediaPlayer.scale = 0f
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
-    fun startStream(reasonPrefix: String? = null) {
-        if (ipInput.isBlank()) {
-            statusText = "Ingresa una dirección IP válida primero."
-            return
-        }
-        prefs.cameraIp = ipInput
-        recentIps = prefs.getRecentIps()
-        val url = prefs.buildStreamUrl(ipInput)
-        statusText = reasonPrefix ?: "Conectando a $url"
-
-        try {
-            mediaPlayer.stop()
-        } catch (_: Exception) {}
-
-        val media = Media(libVLC, Uri.parse(url)).apply {
-            setHWDecoderEnabled(false, false)
-            addOption(":network-caching=300")
-            addOption(":rtsp-tcp")
-        }
-        mediaPlayer.media = media
-        media.release()
-        mediaPlayer.setEventListener { event ->
-            when (event.type) {
-                MediaPlayer.Event.Playing, MediaPlayer.Event.Vout -> {
-                    applyFullStretch()
+LibVLC(context, arrayListOf("--no-drop-late-frames", "--no-skip-frames", "--rtsp-tcp"))
+}
+val mediaPlayer = remember { MediaPlayer(libVLC) }
+fun resetZoom() {
+zoomScale = 1f
+panOffset = Offset.Zero
+}
+fun cycleZoom() {
+val next = when {
+zoomScale < 1.5f -> 2f
+zoomScale < 2.5f -> 3f
+zoomScale < 3.5f -> 4f
+else -> 1f
+}
+zoomScale = next
+if (next == 1f) panOffset = Offset.Zero
+}
+fun openV380App() {
+val packages = listOf("com.macrovideo.v380pro", "com.macrovideo.v380", "com.av380.app")
+var launched = false
+for (pkg in packages) {
+val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
+if (launchIntent != null) {
+launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+context.startActivity(launchIntent)
+launched = true
+break
+}
+}
+if (!launched) {
+Toast.makeText(context, "App V380 no encontrada en el teléfono", Toast.LENGTH_SHORT).show()
+}
+}
+fun applyFullStretch() {
+val w = videoBoxSize.width
+val h = videoBoxSize.height
+if (w > 0 && h > 0) {
+try {
+mediaPlayer.vlcVout.setWindowSize(w, h)
+if (isLandscape) {
+mediaPlayer.aspectRatio = "$w:$h"
+mediaPlayer.scale = 0f
+} else {
+mediaPlayer.aspectRatio = null
+mediaPlayer.scale = 0f
+}
+} catch (_: Exception) {}
+}
+}
+fun startStream(reasonPrefix: String? = null) {
+if (ipInput.isBlank()) {
+statusText = "Ingresa una dirección IP válida primero."
+return
+}
+prefs.cameraIp = ipInput
+recentIps = prefs.getRecentIps()
+val url = prefs.buildStreamUrl(ipInput)
+statusText = reasonPrefix ?: "Conectando a $url"
+try {
+mediaPlayer.stop()
+} catch (_: Exception) {}
+val media = Media(libVLC, Uri.parse(url)).apply {
+setHWDecoderEnabled(false, false)
+addOption(":network-caching=300")
+addOption(":rtsp-tcp")
+}
+mediaPlayer.media = media
+media.release()
+mediaPlayer.setEventListener { event ->
+when (event.type) {
+MediaPlayer.Event.Playing, MediaPlayer.Event.Vout -> {
+applyFullStretch()
 statusText = "En vivo ($ipInput) • $aiStatus"
 }
 MediaPlayer.Event.EncounteredError, MediaPlayer.Event.EndReached -> {
@@ -311,6 +366,7 @@ if (!isConnected) {
 startStream()
 } else {
 isConnected = false
+flashlightDetected = false
 try {
 mediaPlayer.stop()
 } catch (_: Exception) {}
@@ -327,24 +383,26 @@ aiReady = false
 aiStatus = "Error IA: $res"
 }
 }
-// Bucle principal: Análisis IA + Detector de imagen congelada (Watchdog)
-LaunchedEffect(isConnected, aiReady, nightVisionEnabled, nightVisionGreen) {
+// Bucle principal: IA + Watchdog de congelamiento + Detector de Haz de Luz + Perímetro Virtual
+LaunchedEffect(isConnected, aiReady, nightVisionEnabled, nightVisionGreen, perimeterEnabled, zoneLeft, zoneTop, zoneRight, zoneBottom) {
 var lastSignature = 0L
+var lastLuma = -1f
 var frozenCycles = 0
 while (isActive && isConnected) {
 val tv = textureViewRef
 if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
 val rawBmp: Bitmap? = try { tv.bitmap } catch (_: Exception) { null }
 if (rawBmp != null) {
-val currentSignature = withContext(Dispatchers.Default) {
-computeFrameSignature(rawBmp)
+val (currentSignature, currentLuma) = withContext(Dispatchers.Default) {
+analyzeFrameStats(rawBmp)
 }
+// 1. Watchdog de imagen congelada (3.6s)
 if (currentSignature == lastSignature) {
 frozenCycles++
-// 9 ciclos x 400ms = 3.6 segundos congelado -> Reconectar inmediato
 if (frozenCycles >= 9) {
 frozenCycles = 0
 lastSignature = 0L
+lastLuma = -1f
 statusText = "Señal congelada, recuperando..."
 startStream("Recuperando señal de $ipInput...")
 delay(1500L)
@@ -354,6 +412,14 @@ continue
 frozenCycles = 0
 lastSignature = currentSignature
 }
+// 2. Detección de haz de luz / linterna repentina en ambiente oscuro
+if (lastLuma >= 0f && lastLuma < 85f && (currentLuma - lastLuma) > 32f) {
+flashlightDetected = true
+} else if (lastLuma >= 0f && (currentLuma - lastLuma) < 10f) {
+flashlightDetected = false
+}
+lastLuma = currentLuma
+// 3. Análisis IA + Validación de Perímetro Virtual
 if (aiReady) {
 val bmpToProcess = if (nightVisionEnabled) {
 withContext(Dispatchers.Default) {
@@ -362,13 +428,31 @@ applyNightVisionToBitmap(rawBmp, nightVisionGreen)
 } else {
 rawBmp
 }
-frameWidth = bmpToProcess.width
-frameHeight = bmpToProcess.height
+val fW = bmpToProcess.width
+val fH = bmpToProcess.height
+frameWidth = fW
+frameHeight = fH
 val found = detectorHelper.detect(bmpToProcess)
 detections = found
-val personDetected = found.any { it.isPerson }
-intruderActive = personDetected
-if (personDetected) {
+val zoneRectPx = Rect(
+left = zoneLeft * fW,
+top = zoneTop * fH,
+right = zoneRight * fW,
+bottom = zoneBottom * fH
+)
+val personInAlertZone = found.any { det ->
+if (!det.isPerson) return@any false
+if (!perimeterEnabled) return@any true
+val detRect = Rect(
+left = det.boundingBox.left.toFloat(),
+top = det.boundingBox.top.toFloat(),
+right = det.boundingBox.right.toFloat(),
+bottom = det.boundingBox.bottom.toFloat()
+)
+detRect.overlaps(zoneRectPx)
+}
+intruderActive = personInAlertZone
+if (personInAlertZone) {
 showLandscapeHud = true
 alertManager.triggerIntruderAlert()
 val saved = withContext(Dispatchers.IO) {
@@ -387,6 +471,7 @@ delay(400L)
 if (!isConnected) {
 detections = emptyList()
 intruderActive = false
+flashlightDetected = false
 }
 }
 DisposableEffect(Unit) {
@@ -413,30 +498,40 @@ horizontalArrangement = Arrangement.SpaceBetween,
 verticalAlignment = Alignment.CenterVertically
 ) {
 Column(modifier = Modifier.weight(1f)) {
-Text("VigiCam IA • V380", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
+Text("VigiCam IA • V380", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
 Text(
 text = if (photosSavedCount > 0) "$aiStatus • Fotos: $photosSavedCount" else aiStatus,
-fontSize = 12.sp,
+fontSize = 11.sp,
 color = if (aiReady) Color(0xFF81C784) else Color(0xFFFF8A65)
 )
 }
-Row(verticalAlignment = Alignment.CenterVertically) {
+Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+IconButton(onClick = { openV380App() }) {
+Icon(Icons.Default.OpenInNew, contentDescription = "Abrir V380", tint = Color(0xFFFFB74D))
+}
+IconButton(onClick = { showConfigDialog = true }) {
+Icon(Icons.Default.Settings, contentDescription = "Ajustes RTSP", tint = Color(0xFF64B5F6))
+}
+}
+}
+// Barra de herramientas tácticas en vertical
+Row(
+modifier = Modifier
+.fillMaxWidth()
+.horizontalScroll(rememberScrollState())
+.padding(vertical = 2.dp),
+horizontalArrangement = Arrangement.spacedBy(6.dp),
+verticalAlignment = Alignment.CenterVertically
+) {
 FilterChip(
 selected = nightVisionEnabled,
 onClick = { nightVisionEnabled = !nightVisionEnabled },
-label = {
-Text(
-if (nightVisionEnabled) "Noche ON" else "Noche",
-fontSize = 12.sp,
-fontWeight = FontWeight.Bold
-)
-},
+label = { Text(if (nightVisionEnabled) "Noche ON" else "Noche", fontSize = 12.sp) },
 leadingIcon = {
 Icon(
 imageVector = if (nightVisionEnabled) Icons.Default.Brightness2 else Icons.Default.WbSunny,
-contentDescription = "Modo Noche",
-modifier = Modifier.size(16.dp),
-tint = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.LightGray
+contentDescription = null,
+modifier = Modifier.size(16.dp)
 )
 },
 colors = FilterChipDefaults.filterChipColors(
@@ -444,10 +539,26 @@ selectedContainerColor = Color(0xFF1B5E20),
 selectedLabelColor = Color(0xFF69F0AE)
 )
 )
-IconButton(onClick = { showConfigDialog = true }) {
-Icon(Icons.Default.Settings, contentDescription = "Ajustes RTSP", tint = Color(0xFF64B5F6))
+FilterChip(
+selected = perimeterEnabled,
+onClick = { perimeterEnabled = !perimeterEnabled },
+label = { Text(if (perimeterEnabled) "Zona ON" else "Zona", fontSize = 12.sp) },
+leadingIcon = {
+Icon(Icons.Default.CropFree, contentDescription = null, modifier = Modifier.size(16.dp))
+},
+colors = FilterChipDefaults.filterChipColors(
+selectedContainerColor = Color(0xFF8E0000),
+selectedLabelColor = Color.White
+)
+)
+FilterChip(
+selected = zoomScale > 1f,
+onClick = { cycleZoom() },
+label = { Text("Zoom ${(zoomScale * 10).roundToInt() / 10f}x", fontSize = 12.sp) },
+leadingIcon = {
+Icon(Icons.Default.ZoomIn, contentDescription = null, modifier = Modifier.size(16.dp))
 }
-}
+)
 }
 Row(
 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
@@ -513,30 +624,51 @@ label = { Text(savedIp, fontSize = 12.sp) }
 if (intruderActive) {
 Card(
 colors = CardDefaults.cardColors(containerColor = Color(0xFFB71C1C)),
-modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
 ) {
 Row(
-modifier = Modifier.padding(12.dp),
+modifier = Modifier.padding(10.dp),
 verticalAlignment = Alignment.CenterVertically
 ) {
-Icon(Icons.Default.Warning, contentDescription = null, tint = Color.Yellow, modifier = Modifier.size(32.dp))
+Icon(Icons.Default.Warning, contentDescription = null, tint = Color.Yellow, modifier = Modifier.size(28.dp))
 Spacer(Modifier.width(10.dp))
 Text(
-"¡ALERTA INTRUSO DETECTADO!",
+if (perimeterEnabled) "¡INTRUSO EN PERÍMETRO!" else "¡ALERTA INTRUSO DETECTADO!",
 color = Color.White,
 fontWeight = FontWeight.ExtraBold,
-fontSize = 17.sp
+fontSize = 16.sp
+)
+}
+}
+} else if (flashlightDetected) {
+Card(
+colors = CardDefaults.cardColors(containerColor = Color(0xFFE65100)),
+modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+) {
+Row(
+modifier = Modifier.padding(8.dp),
+verticalAlignment = Alignment.CenterVertically
+) {
+Icon(Icons.Default.FlashlightOn, contentDescription = null, tint = Color.Yellow, modifier = Modifier.size(24.dp))
+Spacer(Modifier.width(8.dp))
+Text(
+"¡HAZ DE LUZ / LINTERNA DETECTADO!",
+color = Color.White,
+fontWeight = FontWeight.Bold,
+fontSize = 14.sp
 )
 }
 }
 }
 }
+// Contenedor de Video con Zoom Táctil (1x - 4x), Perímetro Virtual y Cuadros IA
 Box(
 modifier = Modifier
 .fillMaxWidth()
 .weight(1f)
 .padding(top = if (isLandscape) 0.dp else 4.dp)
 .background(Color.Black)
+.clipToBounds()
 .onSizeChanged { newSize ->
 videoBoxSize = newSize
 }
@@ -544,12 +676,43 @@ videoBoxSize = newSize
 width = if (intruderActive) 4.dp else 0.dp,
 color = if (intruderActive) Color.Red else Color.Transparent
 )
-.clickable(
-interactionSource = remember { MutableInteractionSource() },
-indication = null
-) {
+.pointerInput(Unit) {
+detectTapGestures(
+onDoubleTap = {
+if (zoomScale > 1f) resetZoom() else zoomScale = 2.5f
+},
+onTap = {
 if (isLandscape) showLandscapeHud = !showLandscapeHud
 }
+)
+}
+.pointerInput(Unit) {
+detectTransformGestures { _, pan, zoom, _ ->
+val newScale = (zoomScale * zoom).coerceIn(1f, 4f)
+zoomScale = newScale
+if (newScale > 1f) {
+val maxX = (videoBoxSize.width * (newScale - 1f)) / 2f
+val maxY = (videoBoxSize.height * (newScale - 1f)) / 2f
+panOffset = Offset(
+x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+y = (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+)
+} else {
+panOffset = Offset.Zero
+}
+}
+}
+) {
+// Capa escalable (Video + Cuadros IA + Perímetro Virtual se mueven juntos al hacer zoom)
+Box(
+modifier = Modifier
+.fillMaxSize()
+.graphicsLayer(
+scaleX = zoomScale,
+scaleY = zoomScale,
+translationX = panOffset.x,
+translationY = panOffset.y
+)
 ) {
 AndroidView(
 factory = { ctx ->
@@ -564,6 +727,28 @@ modifier = Modifier.fillMaxSize()
 Canvas(modifier = Modifier.fillMaxSize()) {
 val scaleX = size.width / frameWidth.toFloat()
 val scaleY = size.height / frameHeight.toFloat()
+// Dibujar Perímetro Virtual si está activo
+if (perimeterEnabled) {
+val zLeft = zoneLeft * size.width
+val zTop = zoneTop * size.height
+val zWidth = (zoneRight - zoneLeft) * size.width
+val zHeight = (zoneBottom - zoneTop) * size.height
+drawRect(
+color = Color(0x28FF1744),
+topLeft = Offset(zLeft, zTop),
+size = Size(zWidth, zHeight)
+)
+drawRect(
+color = Color(0xFFFF1744),
+topLeft = Offset(zLeft, zTop),
+size = Size(zWidth, zHeight),
+style = Stroke(
+width = 5f,
+pathEffect = PathEffect.dashPathEffect(floatArrayOf(20f, 12f), 0f)
+)
+)
+}
+// Dibujar detecciones de IA
 detections.forEach { det ->
 val boxColor = if (det.isPerson) Color.Red else Color.Green
 drawRect(
@@ -574,10 +759,13 @@ style = Stroke(width = 7f)
 )
 }
 }
+}
 if (!isLandscape || showLandscapeHud) {
-val nightTag = if (nightVisionEnabled) " • [MODO NOCHE]" else ""
+val nightTag = if (nightVisionEnabled) " • [NOCHE]" else ""
+val zoneTag = if (perimeterEnabled) " • [ZONA]" else ""
+val zoomTag = if (zoomScale > 1f) " • [${(zoomScale * 10).roundToInt() / 10f}x]" else ""
 Text(
-text = if (isLandscape) "$statusText$nightTag • Fotos: $photosSavedCount" else "$statusText$nightTag",
+text = if (isLandscape) "$statusText$nightTag$zoneTag$zoomTag • Fotos: $photosSavedCount" else "$statusText$nightTag$zoneTag$zoomTag",
 color = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.White,
 fontSize = 11.sp,
 modifier = Modifier
@@ -599,11 +787,25 @@ verticalAlignment = Alignment.CenterVertically
 Icon(Icons.Default.Warning, contentDescription = null, tint = Color.Yellow)
 Spacer(Modifier.width(8.dp))
 Text(
-"¡ALERTA INTRUSO DETECTADO!",
+if (perimeterEnabled) "¡INTRUSO EN PERÍMETRO!" else "¡ALERTA INTRUSO DETECTADO!",
 color = Color.White,
 fontWeight = FontWeight.ExtraBold,
 fontSize = 16.sp
 )
+}
+}
+} else if (flashlightDetected) {
+Card(
+colors = CardDefaults.cardColors(containerColor = Color(0xDDE65100)),
+modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp)
+) {
+Row(
+modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+verticalAlignment = Alignment.CenterVertically
+) {
+Icon(Icons.Default.FlashlightOn, contentDescription = null, tint = Color.Yellow)
+Spacer(Modifier.width(6.dp))
+Text("¡HAZ DE LUZ DETECTADO!", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
 }
 }
 }
@@ -612,53 +814,69 @@ Row(
 modifier = Modifier
 .align(Alignment.BottomCenter)
 .fillMaxWidth()
-.background(Color(0x88000000))
-.padding(horizontal = 16.dp, vertical = 6.dp),
+.background(Color(0x99000000))
+.padding(horizontal = 10.dp, vertical = 6.dp),
 horizontalArrangement = Arrangement.SpaceBetween,
 verticalAlignment = Alignment.CenterVertically
 ) {
-Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+Row(
+modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+horizontalArrangement = Arrangement.spacedBy(6.dp),
+verticalAlignment = Alignment.CenterVertically
+) {
 Button(
 onClick = { toggleConnection() },
 colors = ButtonDefaults.buttonColors(
 containerColor = if (isConnected) Color(0xFFD32F2F) else Color(0xFF2E7D32)
-)
+),
+contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
 ) {
 Icon(if (isConnected) Icons.Default.Stop else Icons.Default.PlayArrow, contentDescription = null)
 Spacer(Modifier.width(4.dp))
-Text(if (isConnected) "Parar" else "Conectar")
+Text(if (isConnected) "Parar" else "Conectar", fontSize = 12.sp)
 }
 Button(
 onClick = { nightVisionEnabled = !nightVisionEnabled },
 colors = ButtonDefaults.buttonColors(
 containerColor = if (nightVisionEnabled) Color(0xFF1B5E20) else Color(0xFF37474F)
-)
+),
+contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
 ) {
-Icon(
-imageVector = if (nightVisionEnabled) Icons.Default.Brightness2 else Icons.Default.WbSunny,
-contentDescription = null,
-tint = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.White
-)
-Spacer(Modifier.width(4.dp))
-Text(
-if (nightVisionEnabled) "Noche ON" else "Noche",
-color = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.White
-)
+Text(if (nightVisionEnabled) "Noche ON" else "Noche", fontSize = 12.sp)
+}
+Button(
+onClick = { perimeterEnabled = !perimeterEnabled },
+colors = ButtonDefaults.buttonColors(
+containerColor = if (perimeterEnabled) Color(0xFF8E0000) else Color(0xFF37474F)
+),
+contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+) {
+Text(if (perimeterEnabled) "Zona ON" else "Zona", fontSize = 12.sp)
+}
+Button(
+onClick = { cycleZoom() },
+colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF37474F)),
+contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+) {
+Text("${(zoomScale * 10).roundToInt() / 10f}x", fontSize = 12.sp)
+}
+Button(
+onClick = { openV380App() },
+colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF455A64)),
+contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+) {
+Text("V380", fontSize = 12.sp, color = Color(0xFFFFB74D))
 }
 }
-Text(
-text = if (detections.isEmpty()) "Sin detecciones"
-else detections.joinToString { "${it.categoryEs} (${(it.score * 100).toInt()}%)" },
-color = Color.White,
-fontSize = 12.sp
-)
+Spacer(Modifier.width(8.dp))
 Button(
 onClick = { callCarabineros() },
-colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20))
+colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20)),
+contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
 ) {
 Icon(Icons.Default.Call, contentDescription = null, tint = Color.White)
-Spacer(Modifier.width(6.dp))
-Text("CARABINEROS", color = Color.White, fontWeight = FontWeight.Bold)
+Spacer(Modifier.width(4.dp))
+Text("CARABINEROS", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
 }
 }
 } else {
@@ -682,13 +900,13 @@ text = if (detections.isEmpty()) "Detecciones: Ninguna"
 else "Detectado: " + detections.joinToString { "${it.categoryEs} (${(it.score * 100).toInt()}%)" },
 color = Color(0xFFB0BEC5),
 fontSize = 13.sp,
-modifier = Modifier.padding(vertical = 8.dp)
+modifier = Modifier.padding(vertical = 6.dp)
 )
 Button(
 onClick = { callCarabineros() },
 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20)),
 shape = RoundedCornerShape(10.dp),
-modifier = Modifier.fillMaxWidth().height(58.dp)
+modifier = Modifier.fillMaxWidth().height(54.dp)
 ) {
 Icon(Icons.Default.Call, contentDescription = null, tint = Color.White)
 Spacer(Modifier.width(10.dp))
@@ -704,7 +922,7 @@ fontSize = 14.sp
 if (showConfigDialog) {
 AlertDialog(
 onDismissRequest = { showConfigDialog = false },
-title = { Text("Parámetros de conexión VLC") },
+title = { Text("Ajustes de Cámara y Perímetro") },
 text = {
 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
 OutlinedTextField(value = userInput, onValueChange = { userInput = it }, label = { Text("Usuario (opcional)") })
@@ -712,15 +930,24 @@ OutlinedTextField(value = passInput, onValueChange = { passInput = it }, label =
 OutlinedTextField(value = portInput, onValueChange = { portInput = it }, label = { Text("Puerto (ej. 554)") })
 OutlinedTextField(value = pathInput, onValueChange = { pathInput = it }, label = { Text("Ruta (ej. /live/ch00_1)") })
 Row(
-modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+modifier = Modifier.fillMaxWidth(),
 horizontalArrangement = Arrangement.SpaceBetween,
 verticalAlignment = Alignment.CenterVertically
 ) {
-Text("Filtro verde en Modo Noche", fontSize = 14.sp)
-Switch(
-checked = nightVisionGreen,
-onCheckedChange = { nightVisionGreen = it }
-)
+Text("Filtro verde en Modo Noche", fontSize = 13.sp)
+Switch(checked = nightVisionGreen, onCheckedChange = { nightVisionGreen = it })
+}
+Text("Tamaño del Perímetro Virtual:", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+OutlinedButton(onClick = {
+zoneLeft = 0.05f; zoneTop = 0.05f; zoneRight = 0.95f; zoneBottom = 0.95f
+}) { Text("Amplio", fontSize = 12.sp) }
+OutlinedButton(onClick = {
+zoneLeft = 0.20f; zoneTop = 0.20f; zoneRight = 0.80f; zoneBottom = 0.85f
+}) { Text("Centro", fontSize = 12.sp) }
+OutlinedButton(onClick = {
+zoneLeft = 0.30f; zoneTop = 0.30f; zoneRight = 0.70f; zoneBottom = 0.75f
+}) { Text("Estrecho", fontSize = 12.sp) }
 }
 }
 },
