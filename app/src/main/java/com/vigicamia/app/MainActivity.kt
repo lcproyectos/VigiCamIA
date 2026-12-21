@@ -267,7 +267,7 @@ var reconnectTrigger by remember { mutableIntStateOf(0) }
 var aiStatus by remember { mutableStateOf("Iniciando IA...") }
 var aiReady by remember { mutableStateOf(false) }
 var statusText by remember { mutableStateOf("Listo. Escribe la IP completa y pulsa Conectar.") }
-var detections by remember { mutableStateOf<List>(emptyList()) }
+var detections by remember { mutableStateOf(emptyList()) }
 var intruderActive by remember { mutableStateOf(false) }
 var photosSavedCount by remember { mutableIntStateOf(0) }
 var frameWidth by remember { mutableIntStateOf(1) }
