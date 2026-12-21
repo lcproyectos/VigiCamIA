@@ -216,7 +216,6 @@ fun VigiCamScreen() {
     val detectorHelper = remember { ObjectDetectorHelper(context) }
     val snapshotHelper = remember { SnapshotHelper(context) }
 
-    // Almacenamiento local para la bitácora de novedades del turno
     val logPrefs = remember { context.getSharedPreferences("vigicam_shift_logs", Context.MODE_PRIVATE) }
     var shiftLogs by remember {
         mutableStateOf(
@@ -249,10 +248,9 @@ fun VigiCamScreen() {
     var pathInput by remember { mutableStateOf(prefs.streamPath) }
     var showConfigDialog by remember { mutableStateOf(false) }
 
-    // Controles tácticos
     var nightVisionEnabled by remember { mutableStateOf(false) }
     var nightVisionGreen by remember { mutableStateOf(true) }
-var voiceAlertEnabled by remember { mutableStateOf(true) }
+    var voiceAlertEnabled by remember { mutableStateOf(true) }
 var wifiBound by remember { mutableStateOf(false) }
 var zoomScale by remember { mutableFloatStateOf(1f) }
 var panOffset by remember { mutableStateOf(Offset.Zero) }
@@ -275,7 +273,6 @@ var photosSavedCount by remember { mutableIntStateOf(0) }
 var frameWidth by remember { mutableIntStateOf(1) }
 var frameHeight by remember { mutableIntStateOf(1) }
 var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-// Motor de Voz Hablada Offline (Text-to-Speech en Español)
 var ttsReady by remember { mutableStateOf(false) }
 var lastSpokenTime by remember { mutableLongStateOf(0L) }
 val tts = remember {
@@ -302,7 +299,6 @@ tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "vigicam_alert")
 } catch (_: Exception) {}
 }
 }
-// Anclaje obligatorio de red Wi-Fi local (evita que Android suelte el Wi-Fi de la cámara por no tener internet)
 DisposableEffect(Unit) {
 val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 val wifiRequest = NetworkRequest.Builder()
@@ -487,7 +483,6 @@ aiReady = false
 aiStatus = "Error IA: $res"
 }
 }
-// Bucle principal: IA + Watchdog de congelamiento + Haz de Luz + Perímetro + Voz + Bitácora
 LaunchedEffect(isConnected, aiReady, nightVisionEnabled, nightVisionGreen, perimeterEnabled, zoneLeft, zoneTop, zoneRight, zoneBottom) {
 var lastSignature = 0L
 var lastLuma = -1f
@@ -502,7 +497,6 @@ if (rawBmp != null) {
 val (currentSignature, currentLuma) = withContext(Dispatchers.Default) {
 analyzeFrameStats(rawBmp)
 }
-// 1. Watchdog de imagen congelada (3.6s)
 if (currentSignature == lastSignature) {
 frozenCycles++
 if (frozenCycles >= 9) {
@@ -519,7 +513,6 @@ continue
 frozenCycles = 0
 lastSignature = currentSignature
 }
-// 2. Detección de haz de luz / linterna repentina
 if (lastLuma >= 0f && lastLuma < 85f && (currentLuma - lastLuma) > 32f) {
 flashlightDetected = true
 speakAlert("Atención, haz de luz detectado", 7000L)
@@ -532,7 +525,6 @@ addShiftLog("Haz de luz / linterna detectado")
 flashlightDetected = false
 }
 lastLuma = currentLuma
-// 3. Análisis IA + Perímetro Virtual
 if (aiReady) {
 val bmpToProcess = if (nightVisionEnabled) {
 withContext(Dispatchers.Default) {
@@ -654,7 +646,6 @@ Icon(Icons.Default.Settings, contentDescription = "Ajustes RTSP", tint = Color(0
 }
 }
 }
-// Barra de herramientas tácticas en vertical
 Row(
 modifier = Modifier
 .fillMaxWidth()
@@ -813,7 +804,6 @@ fontSize = 14.sp
 }
 }
 }
-// Contenedor de Video con Zoom Táctil (1x - 4x), Perímetro Virtual y Cuadros IA
 Box(
 modifier = Modifier
 .fillMaxWidth()
@@ -1085,7 +1075,6 @@ fontSize = 14.sp
 }
 }
 }
-// Diálogo de Bitácora del Turno
 if (showLogDialog) {
 AlertDialog(
 onDismissRequest = { showLogDialog = false },
