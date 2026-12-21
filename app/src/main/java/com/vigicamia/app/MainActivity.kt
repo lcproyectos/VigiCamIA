@@ -5,6 +5,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.RenderEffect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Brightness2
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
@@ -33,6 +39,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -101,6 +108,67 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun createNightVisionMatrix(greenTint: Boolean = true): ColorMatrix {
+    val grayMatrix = ColorMatrix().apply {
+        setSaturation(0f)
+    }
+    val contrast = 1.8f
+    val brightness = 35f
+    val contrastMatrix = ColorMatrix(
+        floatArrayOf(
+            contrast, 0f, 0f, 0f, brightness,
+            0f, contrast, 0f, 0f, brightness,
+            0f, 0f, contrast, 0f, brightness,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    grayMatrix.postConcat(contrastMatrix)
+
+    if (greenTint) {
+        val tintMatrix = ColorMatrix(
+            floatArrayOf(
+                0.25f, 0f, 0f, 0f, 0f,
+                0f, 1.15f, 0f, 0f, 10f,
+                0f, 0f, 0.25f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+        grayMatrix.postConcat(tintMatrix)
+    }
+    return grayMatrix
+}
+
+private fun applyNightVisionToBitmap(source: Bitmap, greenTint: Boolean): Bitmap {
+    val result = Bitmap.createBitmap(
+        source.width,
+        source.height,
+        source.config ?: Bitmap.Config.ARGB_8888
+    )
+    val canvas = AndroidCanvas(result)
+    val paint = Paint().apply {
+        colorFilter = ColorMatrixColorFilter(createNightVisionMatrix(greenTint))
+    }
+    canvas.drawBitmap(source, 0f, 0f, paint)
+    return result
+}
+
+// Calcula una firma rápida de píxeles para saber si la imagen está congelada
+private fun computeFrameSignature(bmp: Bitmap): Long {
+    var hash = 1125899906842597L
+    val stepX = (bmp.width / 16).coerceAtLeast(1)
+    val stepY = (bmp.height / 16).coerceAtLeast(1)
+    var y = 0
+    while (y < bmp.height) {
+        var x = 0
+        while (x < bmp.width) {
+            hash = 31L * hash + bmp.getPixel(x, y).toLong()
+            x += stepX
+        }
+        y += stepY
+    }
+    return hash
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VigiCamScreen() {
@@ -121,10 +189,14 @@ fun VigiCamScreen() {
     var pathInput by remember { mutableStateOf(prefs.streamPath) }
     var showConfigDialog by remember { mutableStateOf(false) }
 
+    var nightVisionEnabled by remember { mutableStateOf(false) }
+    var nightVisionGreen by remember { mutableStateOf(true) }
+
     var showLandscapeHud by remember { mutableStateOf(true) }
     var videoBoxSize by remember { mutableStateOf(IntSize.Zero) }
 
     var isConnected by remember { mutableStateOf(false) }
+    var reconnectTrigger by remember { mutableIntStateOf(0) }
     var aiStatus by remember { mutableStateOf("Iniciando IA...") }
     var aiReady by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("Listo. Escribe la IP completa y pulsa Conectar.") }
@@ -158,91 +230,154 @@ fun VigiCamScreen() {
         }
     }
 
-    LaunchedEffect(videoBoxSize, isLandscape, isConnected) {
-        if (!isLandscape) showLandscapeHud = true
-        applyFullStretch()
-    }
-
-    val callPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val numberUri = Uri.parse("tel:+56987296485")
-        val intent = if (granted) Intent(Intent.ACTION_CALL, numberUri) else Intent(Intent.ACTION_DIAL, numberUri)
-        context.startActivity(intent)
-    }
-
-    fun callCarabineros() {
-        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
-        if (hasPerm) {
-            context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:+56987296485")))
-        } else {
-            callPermissionLauncher.launch(Manifest.permission.CALL_PHONE)
+    fun startStream(reasonPrefix: String? = null) {
+        if (ipInput.isBlank()) {
+            statusText = "Ingresa una dirección IP válida primero."
+            return
         }
-    }
+        prefs.cameraIp = ipInput
+        recentIps = prefs.getRecentIps()
+        val url = prefs.buildStreamUrl(ipInput)
+        statusText = reasonPrefix ?: "Conectando a $url"
 
-    fun toggleConnection() {
-        if (!isConnected) {
-            if (ipInput.isBlank()) {
-                statusText = "Ingresa una dirección IP válida primero."
-                return
-            }
-            prefs.cameraIp = ipInput
-            recentIps = prefs.getRecentIps()
-            val url = prefs.buildStreamUrl(ipInput)
-            statusText = "Conectando a $url"
-            val media = Media(libVLC, Uri.parse(url)).apply {
-                setHWDecoderEnabled(false, false)
-                addOption(":network-caching=300")
-            }
-            mediaPlayer.media = media
-            media.release()
-            mediaPlayer.setEventListener { event ->
-                if (event.type == MediaPlayer.Event.Playing || event.type == MediaPlayer.Event.Vout) {
-                    applyFullStretch()
-                }
-            }
-            mediaPlayer.play()
-            isConnected = true
-            statusText = "En vivo ($ipInput) • $aiStatus"
-        } else {
+        try {
             mediaPlayer.stop()
-            isConnected = false
-            statusText = "Desconectado. Puedes cambiar la IP completa."
-        }
-    }
+        } catch (_: Exception) {}
 
-    LaunchedEffect(Unit) {
-        val res = detectorHelper.initialize()
-        if (res == "OK") {
-            aiReady = true
-            aiStatus = "IA Lista (ML Kit Offline)"
-        } else {
-            aiReady = false
-            aiStatus = "Error IA: $res"
+        val media = Media(libVLC, Uri.parse(url)).apply {
+            setHWDecoderEnabled(false, false)
+            addOption(":network-caching=300")
+            addOption(":rtsp-tcp")
         }
-    }
-
-    LaunchedEffect(isConnected, aiReady) {
-        while (isActive && isConnected && aiReady) {
-            val tv = textureViewRef
-            if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                val bmp: Bitmap? = try { tv.bitmap } catch (_: Exception) { null }
-                if (bmp != null) {
-                    frameWidth = bmp.width
-                    frameHeight = bmp.height
-                    val found = detectorHelper.detect(bmp)
-                    detections = found
-                    val personDetected = found.any { it.isPerson }
-                    intruderActive = personDetected
-                    if (personDetected) {
-                        showLandscapeHud = true
-                        alertManager.triggerIntruderAlert()
-                        val saved = withContext(Dispatchers.IO) {
-snapshotHelper.captureIntruderPhoto(bmp)
+        mediaPlayer.media = media
+        media.release()
+        mediaPlayer.setEventListener { event ->
+            when (event.type) {
+                MediaPlayer.Event.Playing, MediaPlayer.Event.Vout -> {
+                    applyFullStretch()
+statusText = "En vivo ($ipInput) • $aiStatus"
+}
+MediaPlayer.Event.EncounteredError, MediaPlayer.Event.EndReached -> {
+if (isConnected) {
+reconnectTrigger++
+}
+}
+}
+}
+mediaPlayer.play()
+isConnected = true
+}
+LaunchedEffect(reconnectTrigger) {
+if (reconnectTrigger > 0 && isConnected) {
+statusText = "Señal interrumpida, reconectando..."
+delay(1000L)
+if (isConnected) {
+startStream("Reconectando a $ipInput...")
+}
+}
+}
+LaunchedEffect(nightVisionEnabled, nightVisionGreen, textureViewRef) {
+val tv = textureViewRef ?: return@LaunchedEffect
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+if (nightVisionEnabled) {
+val filter = ColorMatrixColorFilter(createNightVisionMatrix(nightVisionGreen))
+tv.setRenderEffect(RenderEffect.createColorFilterEffect(filter))
+} else {
+tv.setRenderEffect(null)
+}
+}
+}
+LaunchedEffect(videoBoxSize, isLandscape, isConnected) {
+if (!isLandscape) showLandscapeHud = true
+applyFullStretch()
+}
+val callPermissionLauncher = rememberLauncherForActivityResult(
+ActivityResultContracts.RequestPermission()
+) { granted ->
+val numberUri = Uri.parse("tel:+56987296485")
+val intent = if (granted) Intent(Intent.ACTION_CALL, numberUri) else Intent(Intent.ACTION_DIAL, numberUri)
+context.startActivity(intent)
+}
+fun callCarabineros() {
+val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+if (hasPerm) {
+context.startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:+56987296485")))
+} else {
+callPermissionLauncher.launch(Manifest.permission.CALL_PHONE)
+}
+}
+fun toggleConnection() {
+if (!isConnected) {
+startStream()
+} else {
+isConnected = false
+try {
+mediaPlayer.stop()
+} catch (_: Exception) {}
+statusText = "Desconectado. Puedes cambiar la IP completa."
+}
+}
+LaunchedEffect(Unit) {
+val res = detectorHelper.initialize()
+if (res == "OK") {
+aiReady = true
+aiStatus = "IA Lista (ML Kit Offline)"
+} else {
+aiReady = false
+aiStatus = "Error IA: $res"
+}
+}
+// Bucle principal: Análisis IA + Detector de imagen congelada (Watchdog)
+LaunchedEffect(isConnected, aiReady, nightVisionEnabled, nightVisionGreen) {
+var lastSignature = 0L
+var frozenCycles = 0
+while (isActive && isConnected) {
+val tv = textureViewRef
+if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
+val rawBmp: Bitmap? = try { tv.bitmap } catch (_: Exception) { null }
+if (rawBmp != null) {
+val currentSignature = withContext(Dispatchers.Default) {
+computeFrameSignature(rawBmp)
+}
+if (currentSignature == lastSignature) {
+frozenCycles++
+// 9 ciclos x 400ms = 3.6 segundos congelado -> Reconectar inmediato
+if (frozenCycles >= 9) {
+frozenCycles = 0
+lastSignature = 0L
+statusText = "Señal congelada, recuperando..."
+startStream("Recuperando señal de $ipInput...")
+delay(1500L)
+continue
+}
+} else {
+frozenCycles = 0
+lastSignature = currentSignature
+}
+if (aiReady) {
+val bmpToProcess = if (nightVisionEnabled) {
+withContext(Dispatchers.Default) {
+applyNightVisionToBitmap(rawBmp, nightVisionGreen)
+}
+} else {
+rawBmp
+}
+frameWidth = bmpToProcess.width
+frameHeight = bmpToProcess.height
+val found = detectorHelper.detect(bmpToProcess)
+detections = found
+val personDetected = found.any { it.isPerson }
+intruderActive = personDetected
+if (personDetected) {
+showLandscapeHud = true
+alertManager.triggerIntruderAlert()
+val saved = withContext(Dispatchers.IO) {
+snapshotHelper.captureIntruderPhoto(bmpToProcess)
 }
 if (saved) {
 photosSavedCount++
 Toast.makeText(context, "Foto de intruso guardada en Galería", Toast.LENGTH_SHORT).show()
+}
 }
 }
 }
@@ -277,16 +412,41 @@ modifier = Modifier.fillMaxWidth(),
 horizontalArrangement = Arrangement.SpaceBetween,
 verticalAlignment = Alignment.CenterVertically
 ) {
-Column {
+Column(modifier = Modifier.weight(1f)) {
 Text("VigiCam IA • V380", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
 Text(
-text = if (photosSavedCount > 0) "$aiStatus • Fotos guardadas: $photosSavedCount" else aiStatus,
+text = if (photosSavedCount > 0) "$aiStatus • Fotos: $photosSavedCount" else aiStatus,
 fontSize = 12.sp,
 color = if (aiReady) Color(0xFF81C784) else Color(0xFFFF8A65)
 )
 }
+Row(verticalAlignment = Alignment.CenterVertically) {
+FilterChip(
+selected = nightVisionEnabled,
+onClick = { nightVisionEnabled = !nightVisionEnabled },
+label = {
+Text(
+if (nightVisionEnabled) "Noche ON" else "Noche",
+fontSize = 12.sp,
+fontWeight = FontWeight.Bold
+)
+},
+leadingIcon = {
+Icon(
+imageVector = if (nightVisionEnabled) Icons.Default.Brightness2 else Icons.Default.WbSunny,
+contentDescription = "Modo Noche",
+modifier = Modifier.size(16.dp),
+tint = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.LightGray
+)
+},
+colors = FilterChipDefaults.filterChipColors(
+selectedContainerColor = Color(0xFF1B5E20),
+selectedLabelColor = Color(0xFF69F0AE)
+)
+)
 IconButton(onClick = { showConfigDialog = true }) {
 Icon(Icons.Default.Settings, contentDescription = "Ajustes RTSP", tint = Color(0xFF64B5F6))
+}
 }
 }
 Row(
@@ -415,9 +575,10 @@ style = Stroke(width = 7f)
 }
 }
 if (!isLandscape || showLandscapeHud) {
+val nightTag = if (nightVisionEnabled) " • [MODO NOCHE]" else ""
 Text(
-text = if (isLandscape) "$statusText • Fotos: $photosSavedCount" else statusText,
-color = Color.White,
+text = if (isLandscape) "$statusText$nightTag • Fotos: $photosSavedCount" else "$statusText$nightTag",
+color = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.White,
 fontSize = 11.sp,
 modifier = Modifier
 .align(Alignment.TopStart)
@@ -456,6 +617,7 @@ modifier = Modifier
 horizontalArrangement = Arrangement.SpaceBetween,
 verticalAlignment = Alignment.CenterVertically
 ) {
+Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
 Button(
 onClick = { toggleConnection() },
 colors = ButtonDefaults.buttonColors(
@@ -465,6 +627,24 @@ containerColor = if (isConnected) Color(0xFFD32F2F) else Color(0xFF2E7D32)
 Icon(if (isConnected) Icons.Default.Stop else Icons.Default.PlayArrow, contentDescription = null)
 Spacer(Modifier.width(4.dp))
 Text(if (isConnected) "Parar" else "Conectar")
+}
+Button(
+onClick = { nightVisionEnabled = !nightVisionEnabled },
+colors = ButtonDefaults.buttonColors(
+containerColor = if (nightVisionEnabled) Color(0xFF1B5E20) else Color(0xFF37474F)
+)
+) {
+Icon(
+imageVector = if (nightVisionEnabled) Icons.Default.Brightness2 else Icons.Default.WbSunny,
+contentDescription = null,
+tint = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.White
+)
+Spacer(Modifier.width(4.dp))
+Text(
+if (nightVisionEnabled) "Noche ON" else "Noche",
+color = if (nightVisionEnabled) Color(0xFF69F0AE) else Color.White
+)
+}
 }
 Text(
 text = if (detections.isEmpty()) "Sin detecciones"
@@ -531,6 +711,17 @@ OutlinedTextField(value = userInput, onValueChange = { userInput = it }, label =
 OutlinedTextField(value = passInput, onValueChange = { passInput = it }, label = { Text("Contraseña (opcional)") })
 OutlinedTextField(value = portInput, onValueChange = { portInput = it }, label = { Text("Puerto (ej. 554)") })
 OutlinedTextField(value = pathInput, onValueChange = { pathInput = it }, label = { Text("Ruta (ej. /live/ch00_1)") })
+Row(
+modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+horizontalArrangement = Arrangement.SpaceBetween,
+verticalAlignment = Alignment.CenterVertically
+) {
+Text("Filtro verde en Modo Noche", fontSize = 14.sp)
+Switch(
+checked = nightVisionGreen,
+onCheckedChange = { nightVisionGreen = it }
+)
+}
 }
 },
 confirmButton = {
