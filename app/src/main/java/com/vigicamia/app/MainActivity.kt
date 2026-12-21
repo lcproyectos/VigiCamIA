@@ -251,7 +251,7 @@ fun VigiCamScreen() {
     var nightVisionEnabled by remember { mutableStateOf(false) }
     var nightVisionGreen by remember { mutableStateOf(true) }
     var voiceAlertEnabled by remember { mutableStateOf(true) }
-var wifiBound by remember { mutableStateOf(false) }
+    var wifiBound by remember { mutableStateOf(false) }
 var zoomScale by remember { mutableFloatStateOf(1f) }
 var panOffset by remember { mutableStateOf(Offset.Zero) }
 var perimeterEnabled by remember { mutableStateOf(false) }
