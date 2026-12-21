@@ -221,7 +221,7 @@ fun VigiCamScreen() {
         mutableStateOf(
             logPrefs.getString("entries", "")
                 ?.split("\n")
-                ?.filter { it.isNotBlank() }
+                ?.filter { entry -> entry.isNotBlank() }
                 ?: emptyList()
         )
     }
@@ -267,7 +267,7 @@ var reconnectTrigger by remember { mutableIntStateOf(0) }
 var aiStatus by remember { mutableStateOf("Iniciando IA...") }
 var aiReady by remember { mutableStateOf(false) }
 var statusText by remember { mutableStateOf("Listo. Escribe la IP completa y pulsa Conectar.") }
-var detections by remember { mutableStateOf<List>(emptyList()) }
+val detections = remember { mutableStateListOf() }
 var intruderActive by remember { mutableStateOf(false) }
 var photosSavedCount by remember { mutableIntStateOf(0) }
 var frameWidth by remember { mutableIntStateOf(1) }
@@ -296,7 +296,7 @@ if (now - lastSpokenTime >= cooldownMs) {
 lastSpokenTime = now
 try {
 tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "vigicam_alert")
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 }
 }
 DisposableEffect(Unit) {
@@ -310,27 +310,27 @@ override fun onAvailable(network: Network) {
 try {
 connectivityManager.bindProcessToNetwork(network)
 wifiBound = true
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 }
 override fun onLost(network: Network) {
 try {
 connectivityManager.bindProcessToNetwork(null)
 wifiBound = false
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 }
 }
 try {
 connectivityManager.requestNetwork(wifiRequest, callback)
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 onDispose {
 try {
 connectivityManager.bindProcessToNetwork(null)
 connectivityManager.unregisterNetworkCallback(callback)
-} catch (: Exception) {}
+} catch (e: Exception) {}
 try {
 tts?.stop()
 tts?.shutdown()
-} catch (: Exception) {}
+} catch (e: Exception) {}
 }
 }
 val libVLC = remember {
@@ -380,7 +380,7 @@ mediaPlayer.scale = 0f
 mediaPlayer.aspectRatio = null
 mediaPlayer.scale = 0f
 }
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 }
 }
 fun startStream(reasonPrefix: String? = null) {
@@ -394,7 +394,7 @@ val url = prefs.buildStreamUrl(ipInput)
 statusText = reasonPrefix ?: "Conectando a $url"
 try {
 mediaPlayer.stop()
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 val media = Media(libVLC, Uri.parse(url)).apply {
 setHWDecoderEnabled(false, false)
 addOption(":network-caching=300")
@@ -469,7 +469,7 @@ flashlightDetected = false
 addShiftLog("Fin monitoreo cámara ($ipInput)")
 try {
 mediaPlayer.stop()
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 statusText = "Desconectado. Puedes cambiar la IP completa."
 }
 }
@@ -492,11 +492,13 @@ var lastLoggedFlashTime = 0L
 while (isActive && isConnected) {
 val tv = textureViewRef
 if (tv != null && tv.isAvailable && tv.width > 0 && tv.height > 0) {
-val rawBmp: Bitmap? = try { tv.bitmap } catch (_: Exception) { null }
+val rawBmp: Bitmap? = try { tv.bitmap } catch (e: Exception) { null }
 if (rawBmp != null) {
-val (currentSignature, currentLuma) = withContext(Dispatchers.Default) {
+val stats = withContext(Dispatchers.Default) {
 analyzeFrameStats(rawBmp)
 }
+val currentSignature = stats.first
+val currentLuma = stats.second
 if (currentSignature == lastSignature) {
 frozenCycles++
 if (frozenCycles >= 9) {
@@ -538,7 +540,8 @@ val fH = bmpToProcess.height
 frameWidth = fW
 frameHeight = fH
 val found = detectorHelper.detect(bmpToProcess)
-detections = found
+detections.clear()
+detections.addAll(found)
 val zoneRectPx = Rect(
 left = zoneLeft * fW,
 top = zoneTop * fH,
@@ -587,7 +590,7 @@ Toast.makeText(context, "Foto de intruso guardada en Galería", Toast.LENGTH_SHO
 delay(400L)
 }
 if (!isConnected) {
-detections = emptyList()
+detections.clear()
 intruderActive = false
 flashlightDetected = false
 }
@@ -600,7 +603,7 @@ mediaPlayer.vlcVout.detachViews()
 mediaPlayer.release()
 libVLC.release()
 alertManager.shutdown()
-} catch (_: Exception) {}
+} catch (e: Exception) {}
 }
 }
 Column(
@@ -1053,7 +1056,7 @@ Icon(Icons.Default.Call, contentDescription = "Llamar a Carabineros")
 if (!isLandscape) {
 Text(
 text = if (detections.isEmpty()) "Detecciones: Ninguna"
-else "Detectado: " + detections.joinToString { "${it.categoryEs} (${(it.score * 100).toInt()}%)" },
+else "Detectado: " + detections.joinToString { det -> "${det.categoryEs} (${(det.score * 100).toInt()}%)" },
 color = Color(0xFFB0BEC5),
 fontSize = 13.sp,
 modifier = Modifier.padding(vertical = 6.dp)
